@@ -18,9 +18,9 @@ set -euo pipefail
 
 PYTHON_EXE=$(which python3 || which python)
 ROOT_DIR=$(realpath "$(dirname "$0")")
-BUILD_DIR="${ROOT_DIR}/build"
+BUILD_DIR="${DG_BUILD_DIR:-${ROOT_DIR}/build}"
 PKG_DIR="${BUILD_DIR}/deep_gemm"
-DIST_DIR="${ROOT_DIR}/dist"
+DIST_DIR="${DG_DIST_DIR:-${ROOT_DIR}/dist}"
 
 cd "$ROOT_DIR"
 
@@ -70,7 +70,9 @@ echo "--- Compiling _C.so ---"
 "$PYTHON_EXE" sgl_deep_gemm/build_ext.py "$ROOT_DIR" "$PKG_DIR/_C.so"
 
 echo "--- Installing build frontend ---"
-"$PYTHON_EXE" -m pip install --quiet --upgrade build
+if ! "$PYTHON_EXE" -c "import build" >/dev/null 2>&1; then
+    "$PYTHON_EXE" -m pip install --quiet build
+fi
 
 echo "--- Building wheel ---"
 mkdir -p "$DIST_DIR"

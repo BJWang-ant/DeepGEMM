@@ -2,6 +2,8 @@
 
 #include <cutlass/arch/barrier.h>
 
+#include <deep_gemm/comm/barrier_with_timeout_policy.cuh>
+
 #include <deep_gemm/ptx/ld_st.cuh>
 #include <deep_gemm/layout/sym_buffer.cuh>
 #include <deep_gemm/layout/mega_moe.cuh>
@@ -30,7 +32,9 @@ CUTLASS_DEVICE void cluster_sync_with_relaxed_arrive() {
     cute::cluster_wait();
 }
 
-template <uint32_t kNumSMs, uint32_t kGridSyncIndex = 0, typename WorkspaceT, typename sync_scope_t>
+template <uint32_t kNumSMs, uint32_t kGridSyncIndex = 0,
+          BarrierTimeoutPolicy kTimeoutPolicy = BarrierTimeoutPolicy::Diagnostic,
+          typename WorkspaceT, typename sync_scope_t>
 CUTLASS_DEVICE void grid_sync(const WorkspaceT& workspace,
                               const uint32_t& sm_idx, const uint32_t& thread_idx,
                               const sync_scope_t& sync_scope) {
@@ -42,6 +46,21 @@ CUTLASS_DEVICE void grid_sync(const WorkspaceT& workspace,
         const auto old_value = ptx::atomic_add_rel(
             count_ptr, sm_idx == 0 ? (kFinishSumTag - (kNumSMs - 1)) : 1);
         uint32_t new_value;
+        if constexpr (kTimeoutPolicy == BarrierTimeoutPolicy::TrapOnly) {
+            const auto start_clock = clock64();
+            bool timed_out = false;
+            do {
+                new_value = ptx::ld_acq(count_ptr);
+                if (clock64() - start_clock >= kNumTimeoutCycles) {
+                    timed_out = true;
+                    break;
+                }
+            } while (((new_value ^ old_value) & kFinishSumTag) == 0);
+            if (timed_out)
+                handle_grid_sync_timeout<kTimeoutPolicy>(
+                    sm_idx, thread_idx, kGridSyncIndex, old_value, new_value,
+                    old_value ^ kFinishSumTag);
+        } else {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900) && (__CUDA_ARCH__ < 1000) && \
         !(defined(DG_NVLINK_BARRIER_VERBOSE_TIMEOUT) && DG_NVLINK_BARRIER_VERBOSE_TIMEOUT)
         do {
@@ -58,11 +77,14 @@ CUTLASS_DEVICE void grid_sync(const WorkspaceT& workspace,
             }
         } while (((new_value ^ old_value) & kFinishSumTag) == 0);
 #endif
+        }
     }
     sync_scope();
 }
 
-template <uint32_t kNumRanks, uint32_t kNumSMs, uint32_t kNumThreads, uint32_t kGridSyncIndex, uint32_t kTag, typename WorkspaceT, typename sync_scope_t>
+template <uint32_t kNumRanks, uint32_t kNumSMs, uint32_t kNumThreads, uint32_t kGridSyncIndex, uint32_t kTag,
+          BarrierTimeoutPolicy kTimeoutPolicy = BarrierTimeoutPolicy::Diagnostic,
+          typename WorkspaceT, typename sync_scope_t>
 CUTLASS_DEVICE void nvlink_barrier(const WorkspaceT& workspace,
                                    const layout::SymBuffer<kNumRanks>& sym_buffer,
                                    const uint32_t& sm_idx, const uint32_t& thread_idx,
@@ -74,7 +96,7 @@ CUTLASS_DEVICE void nvlink_barrier(const WorkspaceT& workspace,
 
     // Grid sync before NVLink signaling
     if (sync_prologue)
-        grid_sync<kNumSMs, kGridSyncIndex>(workspace, sm_idx, thread_idx, sync_scope);
+        grid_sync<kNumSMs, kGridSyncIndex, kTimeoutPolicy>(workspace, sm_idx, thread_idx, sync_scope);
 
     // `known_counter` is thread 0's copy of the barrier counter as of this barrier, read before SM 0 can advance it.
     // With it, every SM waits on the signal word itself and the trailing grid sync is skipped.
@@ -103,6 +125,20 @@ CUTLASS_DEVICE void nvlink_barrier(const WorkspaceT& workspace,
                 ptx::red_add(counter_ptr, 1);
             }
             const int target = signal_sign ? 0 : static_cast<int>(kNumRanks);
+            if constexpr (kTimeoutPolicy == BarrierTimeoutPolicy::TrapOnly) {
+                const auto start_clock = clock64();
+                bool timed_out = false;
+                while (ptx::ld_acq_sys(signal_ptr) != target) {
+                    if (clock64() - start_clock >= kNumTimeoutCycles) {
+                        timed_out = true;
+                        break;
+                    }
+                }
+                if (timed_out)
+                    handle_nvlink_barrier_timeout<kTimeoutPolicy>(
+                        sym_buffer.rank_idx, *counter_ptr, ptx::ld_acq_sys(signal_ptr),
+                        target, signal_phase, signal_sign, kTag);
+            } else {
             const auto start_clock = clock64();
             // SM90 traps after the wait loop: with a `trap;` inside the loop body ptxas allocates the registers of the region
             // containing the loop against the kernel's launch bound and ignores that region's `setmaxnreg.inc`
@@ -125,6 +161,7 @@ CUTLASS_DEVICE void nvlink_barrier(const WorkspaceT& workspace,
             }
             DG_TRAP_ONLY_DEVICE_ASSERT(not timed_out);
 #endif
+            }
         }
     }
 
@@ -132,7 +169,7 @@ CUTLASS_DEVICE void nvlink_barrier(const WorkspaceT& workspace,
     if (wait_on_all_sms)
         sync_scope();
     else if (sync_epilogue)
-        grid_sync<kNumSMs, kGridSyncIndex>(workspace, sm_idx, thread_idx, sync_scope);
+        grid_sync<kNumSMs, kGridSyncIndex, kTimeoutPolicy>(workspace, sm_idx, thread_idx, sync_scope);
 }
 
 } // namespace deep_gemm::comm

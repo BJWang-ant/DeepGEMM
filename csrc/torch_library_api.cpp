@@ -25,6 +25,7 @@
 #include "apis/mega_gate.hpp"
 #include "apis/mega_mhc.hpp"
 #include "apis/sm90_mega.hpp"
+#include "apis/sm90_fused_mega.hpp"
 
 using namespace deep_gemm;
 using torch::Tensor;
@@ -591,6 +592,92 @@ std::vector<Tensor> dg_slice_symm_buffer_for_sm90_mega_moe(const Tensor& buffer,
     return std::apply([](const auto&... t) { return std::vector<Tensor>{t...}; }, slice(buffer));
 }
 
+// Fused SM90 buffer metadata crosses the dispatcher as scalars; slicing is a
+// separate tensor op instead of the upstream pybind callback.
+int64_t dg_get_token_alignment_for_sm90_fused_mega_moe() {
+    return sm90_fused_mega::get_token_alignment_for_sm90_fused_mega_moe();
+}
+
+auto sm90_fused_symm_buffer_layout(int64_t num_ranks, int64_t num_experts,
+                                   int64_t num_max_tokens_per_rank, int64_t num_topk,
+                                   int64_t hidden, int64_t intermediate_hidden,
+                                   bool use_fp8_dispatch, const std::string& activation,
+                                   int64_t num_experts_per_wave, int64_t l2_act_sf_gran_k) {
+    return sm90_fused_mega::get_symm_buffer_size_for_sm90_fused_mega_moe(
+        static_cast<int>(num_ranks), static_cast<int>(num_experts),
+        static_cast<int>(num_max_tokens_per_rank), static_cast<int>(num_topk),
+        static_cast<int>(hidden), static_cast<int>(intermediate_hidden),
+        use_fp8_dispatch, activation,
+        static_cast<int>(num_experts_per_wave), static_cast<int>(l2_act_sf_gran_k));
+}
+
+std::tuple<int64_t, int64_t, int64_t> dg_get_symm_buffer_size_for_sm90_fused_mega_moe(
+    int64_t num_ranks, int64_t num_experts, int64_t num_max_tokens_per_rank, int64_t num_topk,
+    int64_t hidden, int64_t intermediate_hidden, bool use_fp8_dispatch,
+    const std::string& activation, int64_t num_experts_per_wave, int64_t l2_act_sf_gran_k) {
+    const auto [num_bytes, slice, num_ring_tokens, l2_lag_encoded] = sm90_fused_symm_buffer_layout(
+        num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+        hidden, intermediate_hidden, use_fp8_dispatch, activation,
+        num_experts_per_wave, l2_act_sf_gran_k);
+    return {num_bytes, num_ring_tokens, l2_lag_encoded};
+}
+
+std::vector<Tensor> dg_slice_symm_buffer_for_sm90_fused_mega_moe(
+    const Tensor& buffer, int64_t num_ranks, int64_t num_experts,
+    int64_t num_max_tokens_per_rank, int64_t num_topk,
+    int64_t hidden, int64_t intermediate_hidden, bool use_fp8_dispatch,
+    const std::string& activation, int64_t num_experts_per_wave, int64_t l2_act_sf_gran_k) {
+    const auto [num_bytes, slice, num_ring_tokens, l2_lag_encoded] = sm90_fused_symm_buffer_layout(
+        num_ranks, num_experts, num_max_tokens_per_rank, num_topk,
+        hidden, intermediate_hidden, use_fp8_dispatch, activation,
+        num_experts_per_wave, l2_act_sf_gran_k);
+    DG_HOST_ASSERT(buffer.nbytes() >= static_cast<size_t>(num_bytes));
+    return std::apply([](const auto&... t) { return std::vector<Tensor>{t...}; }, slice(buffer));
+}
+
+void dg_sm90_fused_fp8_mega_moe(
+    const Tensor& y, const Tensor& l1_weights, const Tensor& l1_weights_sf,
+    const Tensor& l2_weights, const Tensor& l2_weights_sf,
+    const OptTensor& cumulative_local_expert_recv_stats, const Tensor& sym_buffer,
+    at::IntArrayRef sym_buffer_ptrs, int64_t rank_idx,
+    int64_t num_max_tokens_per_rank, int64_t num_experts, int64_t num_topk,
+    at::IntArrayRef recipe, const std::string& activation,
+    std::optional<double> activation_clamp, bool fast_math,
+    int64_t num_ring_tokens, int64_t num_tokens_bound,
+    int64_t l2_lag_encoded, int64_t l2_act_sf_gran_k) {
+    DG_HOST_ASSERT(0 <= num_tokens_bound and num_tokens_bound <= std::numeric_limits<int>::max());
+    sm90_fused_mega::sm90_fused_fp8_mega_moe(
+        y, {l1_weights, l1_weights_sf}, {l2_weights, l2_weights_sf},
+        cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs.vec(),
+        static_cast<int>(rank_idx), static_cast<int>(num_max_tokens_per_rank),
+        static_cast<int>(num_experts), static_cast<int>(num_topk), to_tuple3(recipe),
+        activation, to_optional_float(activation_clamp), fast_math,
+        static_cast<int>(num_ring_tokens), static_cast<int>(num_tokens_bound),
+        static_cast<int>(l2_lag_encoded), static_cast<int>(l2_act_sf_gran_k));
+}
+
+void dg_sm90_fused_fp8_mxfp4_mega_moe(
+    const Tensor& y, const Tensor& l1_weights, const Tensor& l1_weights_sf, const Tensor& l1_weights_secondary,
+    const Tensor& l2_weights, const Tensor& l2_weights_sf, const Tensor& l2_weights_secondary,
+    const OptTensor& cumulative_local_expert_recv_stats, const Tensor& sym_buffer,
+    at::IntArrayRef sym_buffer_ptrs, int64_t rank_idx,
+    int64_t num_max_tokens_per_rank, int64_t num_experts, int64_t num_topk,
+    at::IntArrayRef recipe, const std::string& activation,
+    std::optional<double> activation_clamp, bool fast_math,
+    int64_t num_ring_tokens, int64_t num_tokens_bound,
+    int64_t l2_lag_encoded, int64_t l2_act_sf_gran_k, bool split_k) {
+    DG_HOST_ASSERT(0 <= num_tokens_bound and num_tokens_bound <= std::numeric_limits<int>::max());
+    sm90_fused_mega::sm90_fused_fp8_mxfp4_mega_moe(
+        y, {l1_weights, l1_weights_sf, l1_weights_secondary},
+        {l2_weights, l2_weights_sf, l2_weights_secondary},
+        cumulative_local_expert_recv_stats, sym_buffer, sym_buffer_ptrs.vec(),
+        static_cast<int>(rank_idx), static_cast<int>(num_max_tokens_per_rank),
+        static_cast<int>(num_experts), static_cast<int>(num_topk), to_tuple3(recipe),
+        activation, to_optional_float(activation_clamp), fast_math,
+        static_cast<int>(num_ring_tokens), static_cast<int>(num_tokens_bound),
+        static_cast<int>(l2_lag_encoded), static_cast<int>(l2_act_sf_gran_k), split_k);
+}
+
 void dg_fp8_fp4_mega_moe(const Tensor& y, const Tensor& l1_weights, const Tensor& l1_weights_sf,
                          const Tensor& l2_weights, const Tensor& l2_weights_sf,
                          const OptTensor& shared_l1_weights, const OptTensor& shared_l1_weights_sf,
@@ -729,6 +816,7 @@ std::tuple<Tensor, Tensor> dg_bf16_mega_gate(const Tensor& x, const Tensor& weig
 #define DG_K_GROUPED_FP8_GEMM_SCHEMA "(Tensor a, Tensor a_sf, Tensor b, Tensor b_sf, Tensor(a!) d, int[]? ks, Tensor grouped_layout, Tensor? c, int[] recipe, str compiled_dims, bool use_psum_layout, bool use_padded_sf_layout, int epilogue_kind, float? epilogue_scalar, Tensor(z!)? epilogue_sfd, Tensor(y!)? epilogue_count) -> ()"
 #define DG_SYMM_BUFFER_ARGS "int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, str mma_type, str activation, int num_shared_experts"
 #define DG_SM90_SYMM_BUFFER_ARGS "int num_ranks, int num_experts, int num_max_tokens_per_rank, int num_topk, int hidden, int intermediate_hidden, bool use_fp8_dispatch, str activation"
+#define DG_SM90_FUSED_SYMM_BUFFER_ARGS DG_SM90_SYMM_BUFFER_ARGS ", int num_experts_per_wave, int l2_act_sf_gran_k"
 
 TORCH_LIBRARY(deep_gemm, m) {
     // Runtime and config (catch-all: no tensor arguments to dispatch on)
@@ -756,6 +844,11 @@ TORCH_LIBRARY(deep_gemm, m) {
     m.def("get_symm_buffer_size_for_mega_moe(" DG_SYMM_BUFFER_ARGS ") -> int", &dg_get_symm_buffer_size_for_mega_moe);
     m.def("get_symm_buffer_size_for_sm90_mega_moe(" DG_SM90_SYMM_BUFFER_ARGS ") -> int",
           &dg_get_symm_buffer_size_for_sm90_mega_moe);
+
+    m.def("get_token_alignment_for_sm90_fused_mega_moe() -> int",
+          &dg_get_token_alignment_for_sm90_fused_mega_moe);
+    m.def("get_symm_buffer_size_for_sm90_fused_mega_moe(" DG_SM90_FUSED_SYMM_BUFFER_ARGS ") -> (int, int, int)",
+          &dg_get_symm_buffer_size_for_sm90_fused_mega_moe);
 
     // Locality domains (catch-all: allocations and probes create their own CUDA tensors)
     m.def("get_num_locality_domains() -> int", &dg_get_num_locality_domains);
@@ -870,6 +963,18 @@ TORCH_LIBRARY(deep_gemm, m) {
           "bool post_expert_norm, Tensor? post_expert_norm_weight, float post_expert_norm_eps, "
           "bool post_expert_norm_weight_first, bool use_trtllm_weights, "
           "int? global_num_tokens) -> ()");
+    m.def("slice_symm_buffer_for_sm90_fused_mega_moe(Tensor(a) buffer, " DG_SM90_FUSED_SYMM_BUFFER_ARGS ") -> Tensor(a)[]");
+    m.def("sm90_fused_fp8_mega_moe(Tensor(a!) y, Tensor l1_weights, Tensor l1_weights_sf, "
+          "Tensor l2_weights, Tensor l2_weights_sf, Tensor(c!)? cumulative_local_expert_recv_stats, "
+          "Tensor(b!) sym_buffer, int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, "
+          "int num_experts, int num_topk, int[] recipe, str activation, float? activation_clamp, bool fast_math, "
+          "int num_ring_tokens, int num_tokens_bound, int l2_lag_encoded, int l2_act_sf_gran_k) -> ()");
+    m.def("sm90_fused_fp8_mxfp4_mega_moe(Tensor(a!) y, Tensor l1_weights, Tensor l1_weights_sf, "
+          "Tensor l1_weights_secondary, Tensor l2_weights, Tensor l2_weights_sf, Tensor l2_weights_secondary, "
+          "Tensor(c!)? cumulative_local_expert_recv_stats, Tensor(b!) sym_buffer, int[] sym_buffer_ptrs, "
+          "int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, int[] recipe, "
+          "str activation, float? activation_clamp, bool fast_math, int num_ring_tokens, "
+          "int num_tokens_bound, int l2_lag_encoded, int l2_act_sf_gran_k, bool split_k) -> ()");
     m.def("fp8_mega_moe(Tensor(a!) y, Tensor l1_weights, Tensor l1_weights_sf, Tensor l2_weights, "
           "Tensor l2_weights_sf, Tensor(b!)? cumulative_local_expert_recv_stats, Tensor(c!) sym_buffer, "
           "int[] sym_buffer_ptrs, int rank_idx, int num_max_tokens_per_rank, int num_experts, int num_topk, "
@@ -952,6 +1057,9 @@ TORCH_LIBRARY_IMPL(deep_gemm, CUDA, m) {
     m.impl("fp8_fp4_mega_moe", &dg_fp8_fp4_mega_moe);
     m.impl("bf16_mega_moe", &dg_bf16_mega_moe);
     m.impl("fp8_mega_moe", &dg_fp8_mega_moe);
+    m.impl("slice_symm_buffer_for_sm90_fused_mega_moe", &dg_slice_symm_buffer_for_sm90_fused_mega_moe);
+    m.impl("sm90_fused_fp8_mega_moe", &dg_sm90_fused_fp8_mega_moe);
+    m.impl("sm90_fused_fp8_mxfp4_mega_moe", &dg_sm90_fused_fp8_mxfp4_mega_moe);
     m.impl("mega_moe_pre_dispatch", &dg_mega_moe_pre_dispatch);
     m.impl("mega_moe_pre_dispatch_sm90", &dg_mega_moe_pre_dispatch_sm90);
 

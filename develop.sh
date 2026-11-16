@@ -1,25 +1,15 @@
-# Change current directory into project root
-original_dir=$(pwd)
-script_dir=$(realpath "$(dirname "$0")")
-cd "$script_dir"
-
-# Link CUTLASS includes
-ln -sf $script_dir/third-party/cutlass/include/cutlass deep_gemm/include
-ln -sf $script_dir/third-party/cutlass/include/cute deep_gemm/include
-
-# Remove old dist file, build files, and build
-rm -rf build dist
-rm -rf *.egg-info
-python setup.py build
-
-# Find the .so file in build directory and create symlink in current directory
-so_file=$(find build -name "*.so" -type f | head -n 1)
-if [ -n "$so_file" ]; then
-    ln -sf "../$so_file" deep_gemm/
-else
-    echo "Error: No SO file found in build directory" >&2
-    exit 1
-fi
-
-# Open users' original directory
-cd "$original_dir"
+#!/usr/bin/env bash
+# Build the same TORCH_LIBRARY extension used by the sgl-deep-gemm wheel.
+set -euo pipefail
+ROOT_DIR=$(realpath "$(dirname "$0")")
+PYTHON_EXE=$(command -v python3 || command -v python)
+DG_BUILD_DIR=${DG_BUILD_DIR:-${ROOT_DIR}/build}
+cd "$ROOT_DIR"
+git submodule update --init --recursive
+for dependency in cutlass cute; do
+    ln -sfn "${ROOT_DIR}/third-party/cutlass/include/${dependency}" "deep_gemm/include/${dependency}"
+done
+ln -sfn "${ROOT_DIR}/third-party/deep_jit/include/deep_jit" deep_gemm/include/deep_jit
+mkdir -p "${DG_BUILD_DIR}/develop"
+"$PYTHON_EXE" sgl_deep_gemm/build_ext.py "$ROOT_DIR" "${DG_BUILD_DIR}/develop/_C.so"
+ln -sfn "${DG_BUILD_DIR}/develop/_C.so" deep_gemm/_C.so
